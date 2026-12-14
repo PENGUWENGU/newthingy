@@ -13,15 +13,14 @@ on:
           - Debug
   push:
     branches:
-      - main
       - '**'
   pull_request:
     branches:
       - main
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.run_id }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -30,9 +29,10 @@ jobs:
   build-unsigned-ipa:
     name: Build Locus unsigned IPA
     runs-on: macos-14
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4.2.2
+        uses: actions/checkout@v4
         with:
           lfs: false
           submodules: recursive
@@ -40,7 +40,7 @@ jobs:
 
       - name: Cache libidevice_ffi.a
         id: cache-idevice
-        uses: actions/cache@v4.2.2
+        uses: actions/cache@v4
         with:
           path: Vendor/idevice/libidevice_ffi.a
           key: libidevice-ffi-v1-${{ hashFiles('Vendor/idevice/idevice.h') }}
@@ -119,7 +119,7 @@ jobs:
           if ! command -v xcodegen >/dev/null 2>&1; then
             echo "Installing precompiled XcodeGen..."
             mkdir -p /tmp/xcodegen_dl
-            if curl -sSL -f --connect-timeout 15 --retry 2 "https://github.com/yonaskolb/XcodeGen/releases/download/2.46.0/xcodegen.zip" -o /tmp/xcodegen_dl/xcodegen.zip; then
+            if curl -sSL -f --connect-timeout 15 --retry 2 "https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip" -o /tmp/xcodegen_dl/xcodegen.zip; then
               /usr/bin/unzip -qo /tmp/xcodegen_dl/xcodegen.zip -d /tmp/xcodegen_dl
               XCG_ROOT="/tmp/xcodegen_dl/xcodegen"
               if [ ! -d "$XCG_ROOT" ] && [ -d "/tmp/xcodegen_dl/bin" ]; then
@@ -171,7 +171,7 @@ jobs:
           echo "Verified: Main app binary and resources are properly packaged in the IPA."
 
       - name: Upload unsigned IPA (LocusPlus-unsigned)
-        uses: actions/upload-artifact@v4.6.1
+        uses: actions/upload-artifact@v4
         with:
           name: LocusPlus-unsigned
           path: LocusPlus-unsigned.ipa
@@ -180,7 +180,7 @@ jobs:
 
       - name: Upload build logs
         if: always()
-        uses: actions/upload-artifact@v4.6.1
+        uses: actions/upload-artifact@v4
         with:
           name: build-logs
           path: build.log

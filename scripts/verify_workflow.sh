@@ -65,6 +65,11 @@ else
     echo "❌ $WORKFLOW downloads xcodegen.zip without unzipping it"
     ERRORS=$((ERRORS + 1))
   fi
+  # 2c. Prevent queued runs from self-cancelling before starting
+  if grep -q "cancel-in-progress: true" "$WORKFLOW"; then
+    echo "❌ $WORKFLOW enables cancel-in-progress: true which can cancel queued IPA builds before starting"
+    ERRORS=$((ERRORS + 1))
+  fi
   echo "✅ $WORKFLOW conforms to modern CI standards"
 fi
 

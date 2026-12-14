@@ -51,7 +51,7 @@ echo "--- 2. Checking XcodeGen ---"
 if ! command -v xcodegen >/dev/null 2>&1; then
   echo "XcodeGen not found in PATH. Attempting fast precompiled binary install..."
   mkdir -p /tmp/xcodegen_install
-  if curl -sSL -f --connect-timeout 15 --retry 2 "https://github.com/yonaskolb/XcodeGen/releases/download/2.46.0/xcodegen.zip" -o /tmp/xcodegen_install/xcodegen.zip; then
+  if curl -sSL -f --connect-timeout 15 --retry 2 "https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip" -o /tmp/xcodegen_install/xcodegen.zip; then
     unzip -qo /tmp/xcodegen_install/xcodegen.zip -d /tmp/xcodegen_install
     XCG_ROOT="/tmp/xcodegen_install/xcodegen"
     if [ ! -d "$XCG_ROOT" ] && [ -d "/tmp/xcodegen_install/bin" ]; then
