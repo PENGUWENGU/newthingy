@@ -23,12 +23,12 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-unsigned-ipa:
     name: Build Locus unsigned IPA
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 30
     steps:
       - name: Checkout repository
@@ -68,8 +68,10 @@ jobs:
           DOWNLOADED=0
           URLS=(
             "https://raw.githubusercontent.com/ChrisMack32/Locus/main/Vendor/idevice/libidevice_ffi.a"
+            "https://media.githubusercontent.com/media/ChrisMack32/Locus/main/Vendor/idevice/libidevice_ffi.a"
             "https://github.com/ChrisMack32/Locus/raw/main/Vendor/idevice/libidevice_ffi.a"
             "https://raw.githubusercontent.com/${{ github.repository }}/${{ github.ref_name }}/Vendor/idevice/libidevice_ffi.a"
+            "https://media.githubusercontent.com/media/${{ github.repository }}/${{ github.ref_name }}/Vendor/idevice/libidevice_ffi.a"
           )
           
           for url in "${URLS[@]}"; do
@@ -94,15 +96,23 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          SELECTED=""
-          for xcode_path in /Applications/Xcode_16*.app /Applications/Xcode_15*.app /Applications/Xcode*.app; do
-            if [ -d "$xcode_path/Contents/Developer" ]; then
-              SELECTED="$xcode_path"
-              break
-            fi
-          done
-          
-          if [ -n "$SELECTED" ]; then
+          SELECTED=$(python3 - <<'PY'
+          import glob, os, re
+
+          def ver_key(path):
+              nums = [int(x) for x in re.findall(r"\d+", os.path.basename(path))]
+              return (nums, os.path.basename(path))
+
+          candidates = glob.glob("/Applications/Xcode_16*.app") or glob.glob("/Applications/Xcode*.app")
+          valid = [c for c in candidates if os.path.isdir(os.path.join(c, "Contents", "Developer"))]
+          if valid:
+              print(max(valid, key=ver_key))
+          elif os.path.isdir("/Applications/Xcode.app/Contents/Developer"):
+              print("/Applications/Xcode.app")
+          PY
+          )
+
+          if [ -n "$SELECTED" ] && [ -d "$SELECTED/Contents/Developer" ]; then
             echo "Switching to $SELECTED"
             sudo xcode-select -s "$SELECTED"
             echo "DEVELOPER_DIR=$SELECTED/Contents/Developer" >> "$GITHUB_ENV"
@@ -177,6 +187,74 @@ jobs:
           path: LocusPlus-unsigned.ipa
           if-no-files-found: error
           retention-days: 30
+
+      - name: Publish GitHub Release with Feature Notes
+        if: success() && github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUILD_CONFIG: ${{ inputs.configuration || 'Release' }}
+          RUN_NUMBER: ${{ github.run_number }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION=$(awk -F'"' '/MARKETING_VERSION:/ {print $2; exit}' project.yml || true)
+          BUILD_NUM=$(awk -F'"' '/CURRENT_PROJECT_VERSION:/ {print $2; exit}' project.yml || true)
+          VERSION="${VERSION:-1.0.2}"
+          BUILD_NUM="${BUILD_NUM:-3}"
+
+          if [ "$REF_TYPE" = "tag" ]; then
+            RELEASE_TAG="$REF_NAME"
+          else
+            RELEASE_TAG="v${VERSION}-b${BUILD_NUM}.${RUN_NUMBER}"
+          fi
+
+          IPA_SIZE=$(du -h LocusPlus-unsigned.ipa | cut -f1 | tr -d '[:space:]')
+          SHORT_SHA="${GITHUB_SHA::7}"
+          COMMIT_LIST=$(git log -n 5 --pretty=format:'- %s (`%h`)' 2>/dev/null || echo "- Build from \`${SHORT_SHA}\`")
+
+          export VERSION BUILD_NUM IPA_SIZE SHORT_SHA COMMIT_LIST
+          python3 - <<'PY'
+          import os, textwrap
+
+          notes = textwrap.dedent(f"""
+          # Locus v{os.environ['VERSION']} (Build {os.environ['BUILD_NUM']}.{os.environ['RUN_NUMBER']})
+
+          Unsigned sideload-ready IPA build (`LocusPlus-unsigned.ipa`, {os.environ['IPA_SIZE']}) built in **{os.environ['BUILD_CONFIG']}** configuration.
+
+          ## What's New & Key Features
+          - **Live Activities & Dynamic Island**: Live Lock Screen HUD and Dynamic Island controls for both active route navigation (interactive Play/Pause button, ETA, remaining distance, live speed) and stationary/joystick spoofing (`LocusWidgets.appex` embedded inside the IPA).
+          - **Life360 & Find My Movement Realism**: Continuous 1.0 Hz spherical route traversal, configurable ±1–5 mph throttle variance, corner slowdowns, smart traffic light & transit bus dwell stops, Gauss-Markov stationary drift, and one-tap 2.5 km Driving Loop simulation.
+          - **Live Road Speed Limits**: Automatic road speed limit lookup with an interactive HUD speed limit sign badge to match posted speeds.
+          - **Crash Recovery & Precision Route Engine**: Persistent session heartbeat checkpoints so interrupted routes or last spoofed coordinates can be resumed accurately, alongside fixed spherical interpolation, multi-segment GPX support, and race-free task cancellation.
+          - **First-Run Onboarding, Theme Studio & Full Backup/Export**: Customize theme colors, UI glass appearance, and default movement preferences on first launch or in Theme Studio, and export/restore all settings, routes, favorites, and optional pairing credentials as JSON.
+          - **On-Device Pairing & Sideloading Ready**: Supports iOS 27 on-device pairing alongside `.rppairing` import/paste, packaged as a single unsigned IPA ready for SideStore, AltStore, Sideloadly, or LiveContainer.
+
+          ## Build Details
+          - **Artifact**: `LocusPlus-unsigned.ipa`
+          - **Branch / Ref**: `{os.environ['REF_NAME']}` (`{os.environ['SHORT_SHA']}`)
+
+          ## Recent Commits
+          {os.environ['COMMIT_LIST']}
+          """).strip() + "\n"
+          with open("/tmp/RELEASE_NOTES.md", "w", encoding="utf-8") as f:
+              f.write(notes)
+          PY
+
+          RELEASE_TITLE="Locus v${VERSION} (Build ${BUILD_NUM}.${RUN_NUMBER}) — Unsigned IPA"
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "Updating existing GitHub Release $RELEASE_TAG..."
+            gh release upload "$RELEASE_TAG" LocusPlus-unsigned.ipa --clobber
+            gh release edit "$RELEASE_TAG" --title "$RELEASE_TITLE" --notes-file /tmp/RELEASE_NOTES.md
+          else
+            echo "Creating GitHub Release $RELEASE_TAG..."
+            gh release create "$RELEASE_TAG" LocusPlus-unsigned.ipa \
+              --title "$RELEASE_TITLE" \
+              --notes-file /tmp/RELEASE_NOTES.md \
+              --target "${{ github.sha }}"
+          fi
 
       - name: Upload build logs
         if: always()

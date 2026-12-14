@@ -24,14 +24,27 @@ echo "=================================================="
 echo "--- 1. Selecting Xcode Developer Tools ---"
 if [ -z "${DEVELOPER_DIR:-}" ]; then
   SELECTED_XCODE=""
-  for candidate in /Applications/Xcode_16*.app /Applications/Xcode_15*.app /Applications/Xcode*.app; do
-    if [ -d "$candidate/Contents/Developer" ]; then
-      SELECTED_XCODE="$candidate"
-      break
-    fi
-  done
+  if command -v python3 >/dev/null 2>&1; then
+    SELECTED_XCODE=$(python3 - <<'PY'
+import glob, os, re
 
-  if [ -n "$SELECTED_XCODE" ]; then
+def ver_key(path):
+    nums = [int(x) for x in re.findall(r"\d+", os.path.basename(path))]
+    return (nums, os.path.basename(path))
+
+candidates = glob.glob("/Applications/Xcode_16*.app") or glob.glob("/Applications/Xcode*.app")
+valid = [c for c in candidates if os.path.isdir(os.path.join(c, "Contents", "Developer"))]
+if valid:
+    print(max(valid, key=ver_key))
+elif os.path.isdir("/Applications/Xcode.app/Contents/Developer"):
+    print("/Applications/Xcode.app")
+PY
+    )
+  elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+    SELECTED_XCODE="/Applications/Xcode.app"
+  fi
+
+  if [ -n "$SELECTED_XCODE" ] && [ -d "$SELECTED_XCODE/Contents/Developer" ]; then
     echo "Using Xcode at: $SELECTED_XCODE"
     export DEVELOPER_DIR="$SELECTED_XCODE/Contents/Developer"
   fi
@@ -114,6 +127,7 @@ if [ "$NEED_DOWNLOAD" -eq 1 ]; then
   echo "Downloading libidevice_ffi.a..."
   MIRRORS=(
     "https://raw.githubusercontent.com/ChrisMack32/Locus/main/Vendor/idevice/libidevice_ffi.a"
+    "https://media.githubusercontent.com/media/ChrisMack32/Locus/main/Vendor/idevice/libidevice_ffi.a"
     "https://github.com/ChrisMack32/Locus/raw/main/Vendor/idevice/libidevice_ffi.a"
   )
   DOWNLOAD_OK=0

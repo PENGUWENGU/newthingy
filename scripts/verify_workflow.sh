@@ -70,6 +70,20 @@ else
     echo "❌ $WORKFLOW enables cancel-in-progress: true which can cancel queued IPA builds before starting"
     ERRORS=$((ERRORS + 1))
   fi
+  # 2d. Ensure workflow does not target retired macos-14 runner
+  if grep -q "runs-on: macos-14" "$WORKFLOW"; then
+    echo "❌ $WORKFLOW targets retired macos-14 runner (causes immediate cancellation)"
+    ERRORS=$((ERRORS + 1))
+  fi
+  # 2e. Ensure GitHub Release publishing has write permission and release command
+  if ! grep -q "contents: write" "$WORKFLOW"; then
+    echo "❌ $WORKFLOW needs 'contents: write' permission to publish GitHub Releases"
+    ERRORS=$((ERRORS + 1))
+  fi
+  if ! grep -q "gh release create" "$WORKFLOW"; then
+    echo "❌ $WORKFLOW is missing GitHub Release creation step"
+    ERRORS=$((ERRORS + 1))
+  fi
   echo "✅ $WORKFLOW conforms to modern CI standards"
 fi
 
@@ -97,6 +111,10 @@ if [ -f "scripts/build_ipa.sh" ]; then
   fi
   if grep -q "Existing Locus\.xcodeproj will be used" scripts/build_ipa.sh; then
     echo "❌ scripts/build_ipa.sh silently falls back to stale Locus.xcodeproj"
+    ERRORS=$((ERRORS + 1))
+  fi
+  if grep -q "sort -V" scripts/build_ipa.sh || grep -q "sort -V" "$WORKFLOW"; then
+    echo "❌ Detected non-portable GNU 'sort -V' (unsupported on macOS BSD sort)"
     ERRORS=$((ERRORS + 1))
   fi
 fi
