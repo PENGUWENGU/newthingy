@@ -2,7 +2,7 @@ import CoreLocation
 import MapKit
 import Foundation
 
-public enum TravelMode: String, CaseIterable, Identifiable {
+public enum TravelMode: String, CaseIterable, Identifiable, Sendable {
     case walk, sidewalk, run, cycle, bus, drive
 
     public var id: String { rawValue }
@@ -54,7 +54,7 @@ public enum TravelMode: String, CaseIterable, Identifiable {
 }
 
 /// Preferred speed display & input units (mph, km/h, m/s).
-public enum SpeedUnit: String, CaseIterable, Identifiable {
+public enum SpeedUnit: String, CaseIterable, Identifiable, Sendable {
     case mph = "mph"
     case kmh = "km/h"
     case mps = "m/s"

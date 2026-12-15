@@ -393,6 +393,12 @@ struct SettingsView: View {
                         .foregroundStyle(session.primaryAccentColor)
                 }
             }
+
+            NavigationLink {
+                MovementVerificationView()
+            } label: {
+                Label("Telemetry & Movement Verification", systemImage: "waveform.path.ecg")
+            }
         } header: {
             Text("Life360 Simulation")
         } footer: {

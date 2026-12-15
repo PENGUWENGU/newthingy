@@ -107,6 +107,7 @@ targets:
           - "**/Info.plist"
       - path: Locus/Engine/RouteBuilder.swift
       - path: Locus/Engine/RouteSimulationEngine.swift
+      - path: Locus/Engine/MovementVerificationEngine.swift
       - path: Locus/Engine/TravelMode.swift
       - path: Locus/Support/SavedRoute.swift
     settings:
@@ -132,6 +133,14 @@ schemes:
         LocusWidgets: all
     run:
       config: Release
+    test:
+      targets:
+        - LocusTests
+  LocusTests:
+    shared: true
+    build:
+      targets:
+        LocusTests: all
     test:
       targets:
         - LocusTests

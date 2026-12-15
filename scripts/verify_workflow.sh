@@ -84,6 +84,10 @@ else
     echo "❌ $WORKFLOW is missing GitHub Release creation step"
     ERRORS=$((ERRORS + 1))
   fi
+  if ! grep -q "xcodebuild test" "$WORKFLOW"; then
+    echo "❌ $WORKFLOW is missing automated xcodebuild test execution step"
+    ERRORS=$((ERRORS + 1))
+  fi
   echo "✅ $WORKFLOW conforms to modern CI standards"
 fi
 
@@ -99,6 +103,10 @@ else
   fi
   if ! grep -q "AD_HOC_CODE_SIGNING_ALLOWED: YES" project.yml; then
     echo "❌ project.yml does not allow ad-hoc code signing"
+    ERRORS=$((ERRORS + 1))
+  fi
+  if ! grep -q "MovementVerificationEngine.swift" project.yml; then
+    echo "❌ project.yml does not include MovementVerificationEngine.swift in LocusTests"
     ERRORS=$((ERRORS + 1))
   fi
   echo "✅ project.yml signing and target configuration verified"
@@ -134,6 +142,10 @@ if [ ! -f "LocusWidgets/LocusWidgetBundle.swift" ]; then
 fi
 if [ ! -f "Locus/Support/LocusBackupManager.swift" ]; then
   echo "❌ Missing Locus/Support/LocusBackupManager.swift for Profile Transfer"
+  ERRORS=$((ERRORS + 1))
+fi
+if [ ! -f "LocusTests/MovementVerificationTests.swift" ]; then
+  echo "❌ Missing LocusTests/MovementVerificationTests.swift"
   ERRORS=$((ERRORS + 1))
 fi
 

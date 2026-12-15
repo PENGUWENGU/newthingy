@@ -130,6 +130,9 @@ final class SpoofSession: ObservableObject {
     @Published var liveCourseDegrees: Double = 0.0
     @Published var adhereToSpeedLimits: Bool = false
     @Published var currentSpeedLimitInfo: RoadSpeedInfo? = nil
+    @Published var derivedOSSpeedMPH: Double = 0.0
+    @Published var lastOSLocationSnapshot: ObservedOSLocationSnapshot? = nil
+    @Published var selfCheckReports: [MovementAuditReport] = []
 
     var primaryAccentColor: Color {
         accentTheme == .custom ? (Color(hex: customPrimaryHex) ?? accentTheme.primaryColor) : accentTheme.primaryColor
@@ -181,6 +184,7 @@ final class SpoofSession: ObservableObject {
     private let simulationEngine = RouteSimulationEngine()
     private let routeSessionController = RoutePlaybackSessionController()
     private let sessionResources = NonisolatedSessionResources()
+    let pipelineAuditor = LocationPipelineAuditor()
     private var skipCurrentStopRequested = false
     private var smoothedVelocityMPS: Double = 0.0
     private var cumulativeDriftEast: Double = 0.0
@@ -188,6 +192,7 @@ final class SpoofSession: ObservableObject {
     private var persistentCrossTrackError: Double = 0.0
     private var persistentAlongTrackError: Double = 0.0
     private var lastJoystickWallTime: Double = 0.0
+    private var joystickAnchorCoordinate: CLLocationCoordinate2D?
 
     private let favoritesKey = "locus.favorites"
     private let recentsKey = "locus.recents"
@@ -212,6 +217,19 @@ final class SpoofSession: ObservableObject {
         glassTintHex = ThemePreference.glassTintHex
         isGlassTintEnabled = ThemePreference.isGlassTintEnabled
         completionFlashHex = ThemePreference.completionFlashHex
+
+        locationKeeper.onOSLocationUpdate = { [weak self] snapshot in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.lastOSLocationSnapshot = snapshot
+                self.pipelineAuditor.recordOSObservation(snapshot)
+            }
+        }
+    }
+
+    func runMovementVerificationSuite() {
+        let origin = simulated ?? pin ?? locationKeeper.lastKnownCoordinate ?? CLLocationCoordinate2D(latitude: 37.7749, longitude: -122.4194)
+        selfCheckReports = MovementScenarioVerifier.runAllScenarios(origin: origin)
     }
 
     func setDefaultConnectionType(_ type: RouteConnectionType) {
@@ -719,6 +737,7 @@ final class SpoofSession: ObservableObject {
         locationKeeper.start()
         beginBackground()
         joystickActive = true
+        joystickAnchorCoordinate = start
         lastJoystickWallTime = CACurrentMediaTime()
         joystickTimer?.invalidate()
         let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
@@ -737,6 +756,7 @@ final class SpoofSession: ObservableObject {
 
     func stopJoystick(pairing: PairingStore? = nil) {
         joystickActive = false
+        joystickAnchorCoordinate = nil
         joystickVector = .zero
         liveSpeedMPS = 0.0
         joystickTimer?.invalidate()
@@ -900,16 +920,21 @@ final class SpoofSession: ObservableObject {
             var distanceSinceLastLight: Double = 0.0
             var distanceSinceLastBusStop: Double = 0.0
             let stepInterval: Double = 1.0
+            var isFirstLoopPass = true
 
             outerLoop: while self.routeSessionController.isActive(sessionID) {
                 playbackState.resetForLoop()
                 var pendingStops = definedStops
-                var lastEpochWallTime = CACurrentMediaTime()
-                var nextTickDeadline = lastEpochWallTime + stepInterval
+                let wasFirstPass = isFirstLoopPass
+                isFirstLoopPass = false
 
                 await MainActor.run {
                     guard self.routeSessionController.isActive(sessionID) else { return }
-                    self.apply(startCoord, pairing: pairing, markRecent: true)
+                    if wasFirstPass {
+                        self.apply(startCoord, pairing: pairing, markRecent: true)
+                    } else {
+                        self.applySimulatedMovement(startCoord, pairing: pairing, intendedSpeedMPS: self.currentSpeedMPS)
+                    }
                     self.stopResend()
                     self.routeProgress = plan.isPlayable ? 0.0 : 1.0
                     self.remainingRouteDistance = totalRouteDistance
@@ -919,6 +944,9 @@ final class SpoofSession: ObservableObject {
                     self.completedRouteCoordinates = [startCoord]
                     self.remainingRouteCoordinates = capturedFlatCoords
                 }
+
+                var lastEpochWallTime = CACurrentMediaTime()
+                var nextTickDeadline = lastEpochWallTime + stepInterval
 
                 if !self.routeSessionController.isActive(sessionID) { break outerLoop }
 
@@ -952,6 +980,20 @@ final class SpoofSession: ObservableObject {
                         nextTickDeadline = lastEpochWallTime + stepInterval
                     }
 
+                    // Batch all MainActor playback settings into a single hop BEFORE timing measurement
+                    let cfg = await MainActor.run {
+                        (
+                            mode: self.travelMode,
+                            carActive: self.isCarModeActive,
+                            adhereLimit: self.adhereToSpeedLimits,
+                            userSpeedMPS: self.currentSpeedMPS,
+                            trafficLights: self.smartTrafficLights,
+                            busMode: self.isBusModeActive,
+                            busStops: self.busModeSmartStops
+                        )
+                    }
+                    guard self.routeSessionController.isActive(sessionID) else { break outerLoop }
+
                     let epochStart = CACurrentMediaTime()
                     let rawElapsed = max(0.0, epochStart - lastEpochWallTime)
                     // Protect against huge teleports after iOS background suspension without inflating short intervals
@@ -961,15 +1003,15 @@ final class SpoofSession: ObservableObject {
                     // Read turn angle & mode speed for the CURRENT active segment BEFORE stepping
                     let preTurnAngle = playbackState.upcomingTurnAngleDegrees
 
-                    let targetBaseSpeed: Double
-                    let currentMode = await MainActor.run { self.travelMode }
-                    let currentCarActive = await MainActor.run { self.isCarModeActive }
-                    let currentAdhereLimit = await MainActor.run { self.adhereToSpeedLimits }
-                    let currentUserSpeedMPS = await MainActor.run { self.currentSpeedMPS }
-                    let currentTrafficLights = await MainActor.run { self.smartTrafficLights }
-                    let currentBusMode = await MainActor.run { self.isBusModeActive }
-                    let currentBusStops = await MainActor.run { self.busModeSmartStops }
+                    let currentMode = cfg.mode
+                    let currentCarActive = cfg.carActive
+                    let currentAdhereLimit = cfg.adhereLimit
+                    let currentUserSpeedMPS = cfg.userSpeedMPS
+                    let currentTrafficLights = cfg.trafficLights
+                    let currentBusMode = cfg.busMode
+                    let currentBusStops = cfg.busStops
 
+                    let targetBaseSpeed: Double
                     if currentAdhereLimit,
                        let postedLimit = RoadSpeedLimitService.shared.latestSpeedLimit?.speedLimitMPS,
                        (currentMode == .drive || currentMode == .cycle || currentCarActive) {
@@ -1031,11 +1073,25 @@ final class SpoofSession: ObservableObject {
 
                     // Final guard right before hardware location injection so superseded tasks never leak stale GPS
                     guard self.routeSessionController.isActive(sessionID) else { break outerLoop }
-                    _ = LocationEngine.set(
+                    let rpcStart = CACurrentMediaTime()
+                    let injectionResult = LocationEngine.set(
                         latitude: finalCoord.latitude,
                         longitude: finalCoord.longitude,
                         pairingPath: pairing.pairingPath,
                         deviceIP: TunnelConfig.targetIP
+                    )
+                    let rpcLatencyMS = (CACurrentMediaTime() - rpcStart) * 1000.0
+                    let injectionOK: Bool
+                    if case .success = injectionResult { injectionOK = true } else { injectionOK = false }
+
+                    let emittedEntry = self.pipelineAuditor.recordTransmission(
+                        coordinate: finalCoord,
+                        timestamp: Date(),
+                        intendedSpeedMPS: telemetry.speedMPS,
+                        intendedCourseDegrees: telemetry.courseDegrees,
+                        activity: MovementActivityKind(travelMode: currentMode),
+                        injectionSucceeded: injectionOK,
+                        rpcLatencyMS: rpcLatencyMS
                     )
 
                     let completedFlat = step.completedCoordinates
@@ -1046,6 +1102,7 @@ final class SpoofSession: ObservableObject {
                         self.simulated = finalCoord
                         self.pin = finalCoord
                         self.liveSpeedMPS = telemetry.speedMPS
+                        self.derivedOSSpeedMPH = emittedEntry.derivedSpeedMPH
                         self.liveCourseDegrees = telemetry.courseDegrees
                         self.currentSpeedLimitInfo = RoadSpeedLimitService.shared.currentRoadSpeed
                         self.routeProgress = step.progress
@@ -1282,15 +1339,17 @@ final class SpoofSession: ObservableObject {
         await MainActor.run {
             guard self.routeSessionController.isActive(sessionID) else { return }
             self.skipCurrentStopRequested = false
+            self.liveSpeedMPS = 0.0
             self.activeStopName = stopName
             self.activeStopRemainingSeconds = duration
-            self.applySimulatedMovement(stop.coordinate, pairing: pairing)
+            self.applySimulatedMovement(stop.coordinate, pairing: pairing, intendedSpeedMPS: 0.0, activity: .stationary)
             SoundManager.play(.dwell)
         }
 
         await runDwellLoop(duration: duration, sessionID: sessionID) { [weak self] in
             guard let self, self.routeSessionController.isActive(sessionID) else { return }
-            self.applySimulatedMovement(stop.coordinate, pairing: pairing)
+            self.liveSpeedMPS = 0.0
+            self.applySimulatedMovement(stop.coordinate, pairing: pairing, intendedSpeedMPS: 0.0, activity: .stationary)
         }
 
         await MainActor.run {
@@ -1307,6 +1366,7 @@ final class SpoofSession: ObservableObject {
         await MainActor.run {
             guard self.routeSessionController.isActive(sessionID) else { return }
             self.skipCurrentStopRequested = false
+            self.liveSpeedMPS = 0.0
             self.isTrafficLightStopActive = true
             self.activeStopName = "Traffic Light"
             self.activeStopRemainingSeconds = duration
@@ -1315,7 +1375,8 @@ final class SpoofSession: ObservableObject {
 
         await runDwellLoop(duration: duration, sessionID: sessionID) { [weak self] in
             guard let self, self.routeSessionController.isActive(sessionID), let sim = self.simulated else { return }
-            self.applySimulatedMovement(sim, pairing: pairing)
+            self.liveSpeedMPS = 0.0
+            self.applySimulatedMovement(sim, pairing: pairing, intendedSpeedMPS: 0.0, activity: .stationary)
         }
 
         await MainActor.run {
@@ -1333,6 +1394,7 @@ final class SpoofSession: ObservableObject {
         await MainActor.run {
             guard self.routeSessionController.isActive(sessionID) else { return }
             self.skipCurrentStopRequested = false
+            self.liveSpeedMPS = 0.0
             self.isBusStopActive = true
             self.activeStopName = "Bus Passenger Stop"
             self.activeStopRemainingSeconds = duration
@@ -1341,7 +1403,8 @@ final class SpoofSession: ObservableObject {
 
         await runDwellLoop(duration: duration, sessionID: sessionID) { [weak self] in
             guard let self, self.routeSessionController.isActive(sessionID), let sim = self.simulated else { return }
-            self.applySimulatedMovement(sim, pairing: pairing)
+            self.liveSpeedMPS = 0.0
+            self.applySimulatedMovement(sim, pairing: pairing, intendedSpeedMPS: 0.0, activity: .stationary)
         }
 
         await MainActor.run {
@@ -1587,16 +1650,36 @@ final class SpoofSession: ObservableObject {
         return false
     }
 
-    func applySimulatedMovement(_ coordinate: CLLocationCoordinate2D, pairing: PairingStore) {
+    func applySimulatedMovement(
+        _ coordinate: CLLocationCoordinate2D,
+        pairing: PairingStore,
+        intendedSpeedMPS: Double? = nil,
+        activity: MovementActivityKind? = nil
+    ) {
         guard RouteSimulationEngine.isValidCoordinate(coordinate) else { return }
+        let rpcStart = CACurrentMediaTime()
         let result = LocationEngine.set(
             latitude: coordinate.latitude,
             longitude: coordinate.longitude,
             pairingPath: pairing.pairingPath,
             deviceIP: TunnelConfig.targetIP
         )
+        let rpcLatencyMS = (CACurrentMediaTime() - rpcStart) * 1000.0
+        let speedVal = intendedSpeedMPS ?? liveSpeedMPS
+        let resolvedActivity = activity ?? MovementActivityKind(travelMode: travelMode, isStationary: speedVal < 0.05)
+
         switch result {
         case .success:
+            let entry = pipelineAuditor.recordTransmission(
+                coordinate: coordinate,
+                timestamp: Date(),
+                intendedSpeedMPS: speedVal,
+                intendedCourseDegrees: liveCourseDegrees,
+                activity: resolvedActivity,
+                injectionSucceeded: true,
+                rpcLatencyMS: rpcLatencyMS
+            )
+            derivedOSSpeedMPH = entry.derivedSpeedMPH
             simulated = coordinate
             pin = coordinate
             if status != .active {
@@ -1604,6 +1687,15 @@ final class SpoofSession: ObservableObject {
             }
             lastError = nil
         case .failure(let error):
+            _ = pipelineAuditor.recordTransmission(
+                coordinate: coordinate,
+                timestamp: Date(),
+                intendedSpeedMPS: speedVal,
+                intendedCourseDegrees: liveCourseDegrees,
+                activity: resolvedActivity,
+                injectionSucceeded: false,
+                rpcLatencyMS: rpcLatencyMS
+            )
             lastError = error.localizedDescription
             if simulated != nil {
                 status = .dropped(error.localizedDescription)
@@ -1623,15 +1715,27 @@ final class SpoofSession: ObservableObject {
             status = .connecting
         }
         isBusy = true
+        let rpcStart = CACurrentMediaTime()
         let result = LocationEngine.set(
             latitude: coordinate.latitude,
             longitude: coordinate.longitude,
             pairingPath: pairing.pairingPath,
             deviceIP: TunnelConfig.targetIP
         )
+        let rpcLatencyMS = (CACurrentMediaTime() - rpcStart) * 1000.0
         isBusy = false
         switch result {
         case .success:
+            let entry = pipelineAuditor.recordTransmission(
+                coordinate: coordinate,
+                timestamp: Date(),
+                intendedSpeedMPS: isFollowingRoute ? currentSpeedMPS : 0.0,
+                intendedCourseDegrees: liveCourseDegrees,
+                activity: isFollowingRoute ? MovementActivityKind(travelMode: travelMode) : .stationary,
+                injectionSucceeded: true,
+                rpcLatencyMS: rpcLatencyMS
+            )
+            derivedOSSpeedMPH = entry.derivedSpeedMPH
             simulated = coordinate
             pin = coordinate
             status = .active
@@ -1661,6 +1765,15 @@ final class SpoofSession: ObservableObject {
                 )
             }
         case .failure(let error):
+            _ = pipelineAuditor.recordTransmission(
+                coordinate: coordinate,
+                timestamp: Date(),
+                intendedSpeedMPS: isFollowingRoute ? currentSpeedMPS : 0.0,
+                intendedCourseDegrees: liveCourseDegrees,
+                activity: isFollowingRoute ? MovementActivityKind(travelMode: travelMode) : .stationary,
+                injectionSucceeded: false,
+                rpcLatencyMS: rpcLatencyMS
+            )
             lastError = error.localizedDescription
             if simulated != nil {
                 status = .dropped(error.localizedDescription)
@@ -1672,11 +1785,14 @@ final class SpoofSession: ObservableObject {
     }
 
     private func tickJoystick(pairing: PairingStore) {
-        guard joystickActive, let current = simulated else { return }
+        guard joystickActive, let anchor = joystickAnchorCoordinate ?? simulated else { return }
         let magnitude = hypot(joystickVector.dx, joystickVector.dy)
         guard magnitude > 0.08 else {
             smoothedVelocityMPS = max(0.0, smoothedVelocityMPS - 1.5)
             liveSpeedMPS = smoothedVelocityMPS
+            if smoothedVelocityMPS < 0.05 {
+                derivedOSSpeedMPH = 0.0
+            }
             return
         }
         let nx = joystickVector.dx / magnitude
@@ -1704,12 +1820,16 @@ final class SpoofSession: ObservableObject {
         let meters = liveSpeed * dt
 
         let headingDeg = RouteSimulationEngine.normalizeBearing(atan2(nx, ny) * 180.0 / .pi)
-        let nextRaw = offset(coordinate: current, eastMeters: nx * meters, northMeters: ny * meters)
+        liveCourseDegrees = headingDeg
+
+        // Advance cleanly from un-jittered anchor so GPS multipath noise never compounds over time
+        let nextRaw = offset(coordinate: anchor, eastMeters: nx * meters, northMeters: ny * meters)
+        joystickAnchorCoordinate = nextRaw
         let nextNoisy = life360RealismEnabled
             ? applyGPSNoise(to: nextRaw, headingDegrees: headingDeg, speedMPS: liveSpeed)
             : nextRaw
 
-        applySimulatedMovement(nextNoisy, pairing: pairing)
+        applySimulatedMovement(nextNoisy, pairing: pairing, intendedSpeedMPS: liveSpeed)
         if liveActivitiesEnabled && !isFollowingRoute {
             LiveActivityManager.shared.updateSpoofActivity(
                 locationName: "Joystick Navigation",
@@ -1723,26 +1843,40 @@ final class SpoofSession: ObservableObject {
     private func startResend(pairing: PairingStore) {
         resendTimer?.invalidate()
         guard !isFollowingRoute && !joystickActive else { return }
-        // 2.5s high-frequency keepalive with 2D Brownian random walk to prevent Life360 0mph timeouts
+        // 2.5s keepalive with micro-bounded restorative spring (<= ±0.25m, apparent speed < 0.25 mph)
         let timer = Timer(timeInterval: 2.5, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self, let sim = self.simulated else { return }
                 guard !self.isFollowingRoute && !self.joystickActive else { return }
                 var targetCoord = sim
                 if self.stationaryDriftEnabled {
-                    // 2D Brownian drift with restorative spring pulling back toward base anchor
-                    let driftStepEast = Double.random(in: -0.15...0.15) - (self.cumulativeDriftEast * 0.25)
-                    let driftStepNorth = Double.random(in: -0.15...0.15) - (self.cumulativeDriftNorth * 0.25)
-                    self.cumulativeDriftEast = min(0.8, max(-0.8, self.cumulativeDriftEast + driftStepEast))
-                    self.cumulativeDriftNorth = min(0.8, max(-0.8, self.cumulativeDriftNorth + driftStepNorth))
+                    let driftStepEast = Double.random(in: -0.05...0.05) - (self.cumulativeDriftEast * 0.30)
+                    let driftStepNorth = Double.random(in: -0.05...0.05) - (self.cumulativeDriftNorth * 0.30)
+                    self.cumulativeDriftEast = min(0.25, max(-0.25, self.cumulativeDriftEast + driftStepEast))
+                    self.cumulativeDriftNorth = min(0.25, max(-0.25, self.cumulativeDriftNorth + driftStepNorth))
                     targetCoord = self.offset(coordinate: sim, eastMeters: self.cumulativeDriftEast, northMeters: self.cumulativeDriftNorth)
                 }
-                _ = LocationEngine.set(
+                let rpcStart = CACurrentMediaTime()
+                let res = LocationEngine.set(
                     latitude: targetCoord.latitude,
                     longitude: targetCoord.longitude,
                     pairingPath: pairing.pairingPath,
                     deviceIP: TunnelConfig.targetIP
                 )
+                let rpcLatencyMS = (CACurrentMediaTime() - rpcStart) * 1000.0
+                let ok: Bool
+                if case .success = res { ok = true } else { ok = false }
+                let entry = self.pipelineAuditor.recordTransmission(
+                    coordinate: targetCoord,
+                    timestamp: Date(),
+                    intendedSpeedMPS: 0.0,
+                    intendedCourseDegrees: self.liveCourseDegrees,
+                    activity: .stationary,
+                    injectionSucceeded: ok,
+                    rpcLatencyMS: rpcLatencyMS
+                )
+                self.liveSpeedMPS = 0.0
+                self.derivedOSSpeedMPH = entry.derivedSpeedMPH
             }
         }
         RunLoop.main.add(timer, forMode: .common)

@@ -155,6 +155,49 @@ jobs:
           fi
           xcodegen version
 
+      - name: Run Automated Unit & Movement Tests (XCTest)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f "project.yml" ]; then
+            rm -rf Locus.xcodeproj
+            xcodegen generate --spec project.yml
+          fi
+
+          SIM_UDID=$(python3 - <<'PY'
+          import json, subprocess
+
+          out = subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"], text=True)
+          data = json.loads(out)
+          best = None
+          for runtime, devs in data.get("devices", {}).items():
+              if "iOS" not in runtime:
+                  continue
+              for d in devs:
+                  if d.get("isAvailable") and "iPhone" in d.get("name", ""):
+                      best = d["udid"]
+                      if "16" in d["name"] or "15" in d["name"]:
+                          break
+              if best:
+                  break
+          print(best or "")
+          PY
+          )
+
+          if [ -z "$SIM_UDID" ]; then
+            echo "::error::No available iPhone Simulator found to run LocusTests."
+            exit 1
+          fi
+
+          echo "Running LocusTests on iPhone Simulator UDID: $SIM_UDID"
+          set -o pipefail
+          xcodebuild test \
+            -project Locus.xcodeproj \
+            -scheme LocusTests \
+            -destination "platform=iOS Simulator,id=${SIM_UDID}" \
+            CODE_SIGNING_ALLOWED=NO \
+            COMPILER_INDEX_STORE_ENABLE=NO | tee test-results.log
+
       - name: Build and Package Unsigned IPA
         shell: bash
         run: |
@@ -261,6 +304,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: build-logs
-          path: build.log
+          path: |
+            build.log
+            test-results.log
           if-no-files-found: ignore
           retention-days: 7

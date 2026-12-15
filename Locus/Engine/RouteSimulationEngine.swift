@@ -30,10 +30,12 @@ public final class RouteSimulationEngine {
             timestamp: Date = Date(),
             stateTitle: String = "In Motion"
         ) {
+            let cleanMPS = speedMPS.isFinite ? max(0.0, speedMPS) : 0.0
+            let cleanMPH = speedMPH.isFinite ? max(0.0, speedMPH) : (cleanMPS * 2.236936)
             self.coordinate = coordinate
             self.rawCoordinate = rawCoordinate
-            self.speedMPS = max(0.1, speedMPS)
-            self.speedMPH = max(0.2, speedMPH)
+            self.speedMPS = cleanMPS
+            self.speedMPH = cleanMPH
             self.courseDegrees = courseDegrees
             self.altitudeMeters = altitudeMeters
             self.horizontalAccuracy = horizontalAccuracy
@@ -294,14 +296,19 @@ public final class RouteSimulationEngine {
         }
 
         // 3. Mode-specific physiological/mechanical acceleration ramping
+        let isCustomWalkOverride = (travelMode == .walk || travelMode == .sidewalk) && safeBase > 0.95
         let maxAcceleration: Double // m/s^2
         let maxDeceleration: Double // m/s^2
         switch travelMode {
         case .walk, .sidewalk:
             maxAcceleration = 1.2
             maxDeceleration = 1.5
-            // Ensure walking stays naturally bound to 1.0–2.0 mph (0.45–0.90 m/s)
-            targetMPS = min(0.90, max(0.45, targetMPS))
+            // Default walking preset stays naturally within 1.0–2.0 mph; explicit custom speeds above 2.1 mph are honored.
+            if !isCustomWalkOverride {
+                targetMPS = min(0.90, max(0.45, targetMPS))
+            } else {
+                targetMPS = max(0.95, targetMPS)
+            }
         case .run:
             maxAcceleration = 2.0
             maxDeceleration = 2.2
@@ -328,8 +335,12 @@ public final class RouteSimulationEngine {
             if stepCadencePhase > 1_000_000 { stepCadencePhase = stepCadencePhase.truncatingRemainder(dividingBy: 2.0 * .pi) }
             let cadenceFactor = 1.0 + (sin(stepCadencePhase) * 0.04)
             currentFilteredSpeedMPS *= cadenceFactor
-            // Strictly guard walking at 1–2 mph (0.45–0.90 m/s)
-            currentFilteredSpeedMPS = min(0.95, max(0.42, currentFilteredSpeedMPS))
+            if !isCustomWalkOverride {
+                // Strictly guard default walking preset at ~1–2 mph (0.42–0.95 m/s)
+                currentFilteredSpeedMPS = min(0.95, max(0.42, currentFilteredSpeedMPS))
+            } else {
+                currentFilteredSpeedMPS = max(0.42, currentFilteredSpeedMPS)
+            }
         }
 
         return currentFilteredSpeedMPS.isFinite ? max(0.4, currentFilteredSpeedMPS) : max(0.4, safeBase)
@@ -337,8 +348,8 @@ public final class RouteSimulationEngine {
 
     // MARK: - Telemetry Realism & GPS Jitter Injection
 
-    /// Applies subtle 0.5–1.5m satellite multipath noise and Gauss-Markov drift.
-    /// Preserves kinematic velocity and course vector so tracking engines (Life360) validate real motion.
+    /// Applies subtle multipath noise scaled cleanly to travel speed so derived OS velocity (Δd/Δt)
+    /// stays accurate at both walking (~1.6 mph) and highway driving (~35+ mph), and cleanly 0 mph when stationary.
     public func generateTelemetryPayload(
         rawCoordinate: CLLocationCoordinate2D,
         headingDegrees: Double,
@@ -348,9 +359,20 @@ public final class RouteSimulationEngine {
     ) -> TelemetryPayload {
         let safeRaw = Self.clampAndNormalize(rawCoordinate)
         let safeHeading = Self.normalizeBearing(headingDegrees.isFinite ? headingDegrees : lastValidHeading)
-        let safeSpeed = (speedMPS.isFinite && speedMPS > 0) ? speedMPS : 0.1
+        let safeSpeed = (speedMPS.isFinite && speedMPS > 0.0) ? speedMPS : 0.0
         lastValidHeading = safeHeading
         let speedMPH = safeSpeed * 2.236936
+
+        if safeSpeed < 0.05 {
+            return TelemetryPayload(
+                coordinate: safeRaw,
+                rawCoordinate: safeRaw,
+                speedMPS: 0.0,
+                speedMPH: 0.0,
+                courseDegrees: safeHeading,
+                stateTitle: stateTitle == "In Motion" ? "Stationary" : stateTitle
+            )
+        }
 
         guard enableGPSJitter, Self.isValidCoordinate(rawCoordinate) else {
             return TelemetryPayload(
@@ -363,15 +385,19 @@ public final class RouteSimulationEngine {
             )
         }
 
+        // Scale GPS jitter with speed so 1s walking steps (~0.72m) aren't swamped by ±0.9m lateral swings,
+        // while vehicular speeds (>= 4 m/s) keep full 0.5–1.5m multipath realism.
+        let jitterScale = min(1.0, max(0.08, safeSpeed / 4.0))
+
         // 1st-order Gauss-Markov atmospheric/multipath correlation
         persistentCrossTrackError = (persistentCrossTrackError * 0.80) + Double.random(in: -0.12...0.12)
         persistentAlongTrackError = (persistentAlongTrackError * 0.80) + Double.random(in: -0.06...0.06)
-        let totalAlong = max(-0.20, min(0.20, persistentAlongTrackError))
-        let totalCross = max(-0.60, min(0.60, persistentCrossTrackError))
+        let totalAlong = max(-0.20, min(0.20, persistentAlongTrackError)) * jitterScale
+        let totalCross = max(-0.60, min(0.60, persistentCrossTrackError)) * jitterScale
 
-        // High frequency micro-jitter (predominantly lateral cross-track so forward speed is never cancelled)
-        let microCross = Double.random(in: -0.30...0.30)
-        let microAlong = Double.random(in: -0.10...0.10)
+        // High frequency micro-jitter (predominantly lateral cross-track so forward speed is preserved)
+        let microCross = Double.random(in: -0.30...0.30) * jitterScale
+        let microAlong = Double.random(in: -0.10...0.10) * jitterScale
 
         let headingRad = safeHeading * .pi / 180.0
         let alongMeters = totalAlong + microAlong

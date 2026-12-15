@@ -5,11 +5,19 @@ final class BackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
     private let manager = CLLocationManager()
     private let lock = NSLock()
     private var _lastKnownCoordinate: CLLocationCoordinate2D?
+    private var _lastObservedSnapshot: ObservedOSLocationSnapshot?
+    var onOSLocationUpdate: ((ObservedOSLocationSnapshot) -> Void)?
 
     var lastKnownCoordinate: CLLocationCoordinate2D? {
         lock.lock()
         defer { lock.unlock() }
         return _lastKnownCoordinate
+    }
+
+    var lastObservedSnapshot: ObservedOSLocationSnapshot? {
+        lock.lock()
+        defer { lock.unlock() }
+        return _lastObservedSnapshot
     }
 
     override init() {
@@ -36,8 +44,18 @@ final class BackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
         guard let latest = locations.last,
               latest.horizontalAccuracy >= 0,
               RouteSimulationEngine.isValidCoordinate(latest.coordinate) else { return }
+        let snapshot = ObservedOSLocationSnapshot(
+            coordinate: latest.coordinate,
+            horizontalAccuracy: latest.horizontalAccuracy,
+            speedMPS: latest.speed,
+            courseDegrees: latest.course,
+            timestamp: latest.timestamp
+        )
         lock.lock()
         _lastKnownCoordinate = latest.coordinate
+        _lastObservedSnapshot = snapshot
+        let callback = onOSLocationUpdate
         lock.unlock()
+        callback?(snapshot)
     }
 }
